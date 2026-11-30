@@ -124,7 +124,7 @@ ip rule add pref 93 fwmark 0x4/0xff lookup main
 ip rule add pref 94 fwmark 0x5/0xff lookup main
 ```
 
-ผล: PC `192.168.1.50` ping `8.8.8.8` ผ่าน `192.168.1.1` สำเร็จ
+ผล: PC `<PC_LAN_IP>` ping `8.8.8.8` ผ่าน `<OLD_LAN_IP>` สำเร็จ
 
 ---
 
@@ -240,3 +240,135 @@ binary มี symbol `CmdParamPowerOn` แต่หลัง reboot `/var/tmp/bo
 - `hooks4.u8` — หลักฐานไม่มี hook ใน `/userconfig`
 - `cmdparam3.u8`, `cmdmod2.u8` — การสืบค้น `CMDPARAMINFO` / `integrate`
 - `mounts99.u8`, `cmd5.u8`, `cmd6.u8` — rootfs ro / remount ไม่สำเร็จ
+
+---
+
+## 7. WiFi WAN (ทางเลือกที่ใช้จริงตอนนี้)
+
+### 7.1 ค้นหา interface ของ STA
+
+```sh
+ifconfig -a | grep apcli
+iwconfig apcli0
+iwconfig apcli5g0
+```
+
+พบ:
+
+```text
+apcli0    HWaddr <APCLI0_MAC>   Mode:Managed  Not-Associated
+apcli5g0  HWaddr <APCLI5G_MAC>  Mode:Managed  Not-Associated
+```
+
+ตาราง DB ที่เกี่ยวข้อง:
+
+```text
+STAIF      0 ApCliIfName0=apcli0 ApCliIfName1=apcli5g0 Enable=0
+STAProfile 0 CardBind=1 Valid=0
+STAProfile 1 CardBind=2 Valid=0
+```
+
+`CardBind=1` → `apcli0` (2.4 GHz), `CardBind=2` → `apcli5g0` (5 GHz)
+
+### 7.2 สแกน 5GHz
+
+`iwlist` / `iwpriv get_site_survey` ใช้ไม่ได้:
+
+```text
+iwlist apcli5g0 scan        -> Operation not supported
+iwpriv apcli5g0 get_site_survey -> Segmentation fault
+```
+
+คำสั่งที่ใช้ได้เป็นของ cspd:
+
+```sh
+sendcmd 1 wlan_mgr show wifiscan 1
+sendcmd 1 wlan_mgr show wifiget 1
+```
+
+ผล: พบ AP 5 GHz หลายตัว (redact SSID/BSSID ทั้งหมด) ตัวที่เลือกเป็น WPA2-PSK/AES, 80 MHz, channel `<CHANNEL>`, สัญญาณดี
+
+### 7.3 ตั้งค่า STA ให้ติด AP
+
+```sh
+sendcmd 1 DB set STAProfile 1 ESSID <SSID>
+sendcmd 1 DB set STAProfile 1 BSSID <AP_BSSID>
+sendcmd 1 DB set STAProfile 1 AuthMode 3
+sendcmd 1 DB set STAProfile 1 EncrypType 2
+sendcmd 1 DB set STAProfile 1 WPAPSK <WIFI_PASSWORD>
+sendcmd 1 DB set STAProfile 1 Channel <CHANNEL>
+sendcmd 1 DB set STAProfile 1 CardBind 2
+sendcmd 1 DB set STAProfile 1 Valid 1
+sendcmd 1 DB set STAIF 0 Enable 1
+sendcmd 1 DB save
+sendcmd 1 wlan_mgr apcli on
+sendcmd 1 wlan_mgr apcli 1
+```
+
+ตรวจสอบ:
+
+```sh
+iwconfig apcli5g0
+sendcmd 1 wlan_mgr show staConnectStatus 1
+sendcmd 1 wlan_mgr show assochistory 1
+```
+
+ผล: `ESSID:<SSID>`, `Access Point: <AP_BSSID>`, `status online`, EAPOL handshake สำเร็จ
+
+หมายเหตุ: `STAIF Enable` บางครั้งถูก cspd รีเซ็ตเป็น `0` เอง → ต้องเช็คและเซตใหม่หลังทดสอบ association หลายรอบ
+
+### 7.4 ปัญหา subnet ชนกัน
+
+AP ต้นทางใช้ `192.168.1.0/24` และ gateway `.1` ซึ่งตรงกับ IP LAN เดิมของ ONT → เกิด:
+
+- `arp -a` บน PC ชี้ `<OLD_LAN_IP>` ไป MAC ของ AP ต้นทาง
+- TCP/23 ไป `.1` timeout (web/80 ยังติดเพราะ AP เปิด web ด้วย)
+- cspd ยังเอา `apcli5g0` เข้า `br0` อัตโนมัติ → ยิ่งทำให้ชน
+
+แก้ไข:
+
+```sh
+sendcmd 1 DB set IPv4Address 0 IPAddress <LAN_IP>
+sendcmd 1 DB save
+ifconfig br0 <LAN_IP> netmask <LAN_MASK>
+brctl delif br0 apcli5g0
+```
+
+กู้ telnet ตอนหลุด (รัน elevated บน PC):
+
+```powershell
+arp -s <OLD_LAN_IP> <ONT_BR0_MAC>
+```
+
+### 7.5 DHCP และผลลัพธ์สุดท้าย
+
+`udhcpc` ที่รันด้วย BusyBox armel ได้ lease ช้ากว่าที่คาด (ตอนแรกขึ้น `no lease, forking to background` แล้วค่อยได้ IP ภายหลัง):
+
+```text
+apcli5g0  inet addr:<STA_IP>  Mask:<LAN_MASK>
+default via <UPSTREAM_GW> dev apcli5g0
+WAN up: <STA_IP> gw=<UPSTREAM_GW> dns=<UPSTREAM_GW>
+```
+
+ต้องเพิ่ม policy rule เพราะ firmware ยังมี rule เดิมที่ mangle LAN ไป `table.DEV.IP.IF1`:
+
+```sh
+for p in 90 91 92 93 94; do ip rule del pref $p 2>/dev/null; done
+ip rule add pref 90 fwmark 0x1/0xff lookup main
+ip rule add pref 91 fwmark 0x2/0xff lookup main
+ip rule add pref 92 fwmark 0x3/0xff lookup main
+ip rule add pref 93 fwmark 0x4/0xff lookup main
+ip rule add pref 94 fwmark 0x5/0xff lookup main
+ip route flush cache
+```
+
+ผลทดสอบ:
+
+```text
+ping จาก ONT source <LAN_IP> -> 8.8.8.8 : 3/3  (~10 ms)
+ping จาก PC <PC_LAN_IP>      -> 8.8.8.8 : 3/3  (~10 ms)
+telnet <LAN_IP> จาก LAN3      : สำเร็จ
+DNS A www.google.com          : สำเร็จ
+```
+
+`wan_up.sh` / `udhcpc.script` ใน repo ถูกปรับให้ใช้ `WANIF=${WANIF:-apcli5g0}` และapply rule/ถอด bridge ทุกครั้งที่ได้ lease

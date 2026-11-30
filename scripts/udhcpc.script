@@ -1,9 +1,15 @@
 #!/bin/sh
-# BusyBox udhcpc notify script for ZTE F6107A WAN on eth3
-[ -n "$interface" ] || interface=eth3
+# BusyBox udhcpc notify script for ZTE F6107A DHCP WAN.
+# $interface is supplied by udhcpc; default kept for manual invocations.
+[ -n "$interface" ] || interface=apcli5g0
 
 case "$1" in
   bound|renew)
+    # cspd may have added the WiFi client back to br0; keep WAN routed.
+    if brctl show br0 2>/dev/null | grep -qw "$interface"; then
+      brctl delif br0 "$interface"
+    fi
+
     ifconfig "$interface" "$ip" netmask "$subnet"
     if [ -n "$router" ]; then
       route del default 2>/dev/null
@@ -15,6 +21,18 @@ case "$1" in
         echo "nameserver $d" >> /etc/resolv.conf
       done
     fi
+
+    # Re-apply firmware policy-route workaround on every lease event.
+    for p in 90 91 92 93 94; do
+      ip rule del pref "$p" 2>/dev/null
+    done
+    ip rule add pref 90 fwmark 0x1/0xff lookup main 2>/dev/null
+    ip rule add pref 91 fwmark 0x2/0xff lookup main 2>/dev/null
+    ip rule add pref 92 fwmark 0x3/0xff lookup main 2>/dev/null
+    ip rule add pref 93 fwmark 0x4/0xff lookup main 2>/dev/null
+    ip rule add pref 94 fwmark 0x5/0xff lookup main 2>/dev/null
+    ip route flush cache
+
     echo 1 > /proc/sys/net/ipv4/ip_forward
     iptables -t nat -C POSTROUTING -o "$interface" -j MASQUERADE 2>/dev/null || \
       iptables -t nat -A POSTROUTING -o "$interface" -j MASQUERADE
