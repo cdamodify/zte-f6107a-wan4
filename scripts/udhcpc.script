@@ -1,0 +1,31 @@
+#!/bin/sh
+# BusyBox udhcpc notify script for ZTE F6107A WAN on eth3
+[ -n "$interface" ] || interface=eth3
+
+case "$1" in
+  bound|renew)
+    ifconfig "$interface" "$ip" netmask "$subnet"
+    if [ -n "$router" ]; then
+      route del default 2>/dev/null
+      route add default gw "$router" dev "$interface"
+    fi
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+    iptables -t nat -C POSTROUTING -o "$interface" -j MASQUERADE 2>/dev/null || \
+      iptables -t nat -A POSTROUTING -o "$interface" -j MASQUERADE
+    iptables -C FORWARD -i br0 -o "$interface" -j ACCEPT 2>/dev/null || \
+      iptables -A FORWARD -i br0 -o "$interface" -j ACCEPT
+    iptables -C FORWARD -i "$interface" -o br0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+      iptables -A FORWARD -i "$interface" -o br0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+    echo "WAN up: $ip gw=$router dns=$dns" > /var/tmp/wan_status
+    ;;
+  deconfig)
+    ifconfig "$interface" 0.0.0.0
+    echo "WAN down" > /var/tmp/wan_status
+    ;;
+esac
