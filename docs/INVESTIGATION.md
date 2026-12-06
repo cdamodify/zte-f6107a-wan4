@@ -255,6 +255,55 @@ ip route                ->  default via <UPSTREAM_GW> dev apcli5g0
 
 > ก่อนแก้ `ViewName` เป็น `DEV.*` แถวถูกบันทึกอยู่ (`sendcmd 1 DB p CMDPARAMINFO` เห็น) แต่ `/var/tmp/cmdparam_hook` ไม่ถูกสร้าง — ยืนยันว่าเป็นปัญหาที่ filter ไม่ใช่การ save
 
+### 4.5 DNS landing page / DHCP DNS
+
+เมื่อ firmware คิดว่า WAN (PON) ล่ม จะเปิด captive portal:
+
+| หลักฐาน | ค่า |
+|---|---|
+| `/var/tmp/deceive.conf` | `Enable 1`, `IPv4Addr 10.10.10.10`, `IPv6Addr ::` |
+| DNS query ผ่าน `<LAN_IP>` | `www.google.com A 10.10.10.10`, `AAAA ::` |
+| `iptables -t nat -L PREROUTING` | DNAT `tcp 80/443`, `udp 53` → `<LAN_IP>` (`match:LANDEV`) |
+| `/var/tmp/aistemplog.txt` | `|dnsmasq|bind interface socket failed 99` (Cannot assign requested address) |
+
+ปิด landing page:
+
+```sh
+sendcmd 1 DB set DnsLandingPage 0 Enable 0
+sendcmd 1 DB save
+```
+
+หลัง reboot: `deceive.conf` ไม่ถูกสร้าง, DNAT หาย, DNS ไม่ตอบ `10.10.10.10` แล้ว
+
+เนื่องจาก dnsmasq ยัง bind ไม่ได้ (พยายาม bind address ของ WAN ที่ไม่มี) จึงให้ DHCP
+แจก DNS สาธารณะโดยตรง:
+
+```sh
+sendcmd 1 DB set DHCP4sPool 0 DnsServerSource 1
+sendcmd 1 DB set DHCP4sPool 0 DNSServers1 1.1.1.1
+sendcmd 1 DB set DHCP4sPool 0 DNSServers2 9.9.9.9
+sendcmd 1 DB set DHCP4sPool 0 MinAddress <DHCP_START>
+sendcmd 1 DB set DHCP4sPool 0 MaxAddress <DHCP_END>
+sendcmd 1 DB set DHCP4sPool 0 SubnetMask 255.255.255.0
+sendcmd 1 DB set DHCP4sPool 0 IPRouters <LAN_IP>
+sendcmd 1 DB save
+sendcmd 1 dhcps get partrst
+```
+
+`DB set` อย่างเดียวไม่พอ: pool ใน memory (`sendcmd 1 dhcps ippool`) ยังเป็นค่าเก่า
+จนกว่าจะ `get partrst` หรือ reboot
+
+ผลทดสอบ DHCP จริง (สลับ PC เป็น DHCP ชั่วคราว):
+
+```text
+IPAddress      = <DHCP_START>/24 (Dhcp)
+DNS Servers    = 1.1.1.1, ...
+```
+
+pool อยู่ในตาราง `DHCP4sPool` (view `DEV.V4DP.Sr.Pl1`) — ไม่ใช่ `DHCP4sServer`
+field สำคัญ: `DnsServerSource`, `DNSServers1/2/3`, `MinAddress`, `MaxAddress`,
+`IPRouters`, `SubnetMask`
+
 ---
 
 ## 5. สิ่งที่ลองแล้วและผล

@@ -267,12 +267,71 @@ tracert 1.1.1.1
 
 ---
 
+## DNS / Landing page / DHCP DNS
+
+ONT มีพฤติกรรม **captive portal** เมื่อ firmware คิดว่า WAN (PON) ล่ม:
+
+- `/var/tmp/deceive.conf` → `Enable 1`, `IPv4Addr 10.10.10.10`
+- dnsmasq ตอบทุกโดเมนเป็น `10.10.10.10` (AAAA เป็น `::`)
+- `iptables -t nat PREROUTING` มี DNAT `tcp 80/443` + `udp 53` → `br0`
+
+ปิด landing page:
+
+```sh
+sendcmd 1 DB set DnsLandingPage 0 Enable 0
+sendcmd 1 DB save
+```
+
+หลัง reboot `deceive.conf` จะหายไปและ DNAT จะไม่ถูกติดตั้ง
+
+### ให้ DHCP แจก DNS สาธารณะโดยตรง
+
+dnsmasq ของ ONT อาจ bind ไม่ได้ (`bind interface socket failed errno=99`
+เพราะไป bind address ของ WAN ที่ไม่มี) จึงควรให้ DHCP แจก DNS สาธารณะแทน:
+
+```sh
+sendcmd 1 DB set DHCP4sPool 0 DnsServerSource 1
+sendcmd 1 DB set DHCP4sPool 0 DNSServers1 1.1.1.1
+sendcmd 1 DB set DHCP4sPool 0 DNSServers2 9.9.9.9
+sendcmd 1 DB set DHCP4sPool 0 MinAddress <DHCP_START>
+sendcmd 1 DB set DHCP4sPool 0 MaxAddress <DHCP_END>
+sendcmd 1 DB set DHCP4sPool 0 SubnetMask 255.255.255.0
+sendcmd 1 DB set DHCP4sPool 0 IPRouters <LAN_IP>
+sendcmd 1 DB save
+
+# ให้ dhcps โหลด pool ใหม่ทันที (ไม่ต้อง reboot)
+sendcmd 1 dhcps get partrst
+```
+
+ตรวจสอบ:
+
+```sh
+sendcmd 1 dhcps ippool | grep -E 'start=|end=|GateWay=|dns1=|dns2='
+```
+
+ผลที่ได้:
+
+```text
+start=<DHCP_START>  end=<DHCP_END>
+GateWay=<LAN_IP>
+dns1=1.1.1.1  dns2=9.9.9.9
+```
+
+> pool เดิมอาจยังเป็น `192.168.1.x` (ค่า default) ต้องแก้เป็น subnet ของ LAN จริง
+> ไม่อย่างนั้น DHCP client จะได้ IP ไปชนกับ subnet ของ AP ต้นทาง
+
+---
+
 ## การตั้งค่า DB ที่ค้างอยู่
 
 ค่าต่อไปนี้ถูก `sendcmd 1 DB save` ไว้แล้ว:
 
 ```text
 IPv4Address 0 IPAddress=<LAN_IP> SubnetMask=<LAN_MASK>
+
+DnsLandingPage 0 Enable=0
+DHCP4sPool 0 DnsServerSource=1 DNSServers1=1.1.1.1 DNSServers2=9.9.9.9
+DHCP4sPool 0 MinAddress=<DHCP_START> MaxAddress=<DHCP_END> IPRouters=<LAN_IP> SubnetMask=255.255.255.0
 
 STAIF 0 Enable=1   # boot_hook.sh เรียก "apcli on" ตั้งเป็น 1 ทุก boot
 STAProfile 1 ESSID=<SSID> BSSID=<AP_BSSID> AuthMode=3 EncrypType=2
