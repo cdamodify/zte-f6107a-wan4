@@ -304,6 +304,27 @@ pool อยู่ในตาราง `DHCP4sPool` (view `DEV.V4DP.Sr.Pl1`) —
 field สำคัญ: `DnsServerSource`, `DNSServers1/2/3`, `MinAddress`, `MaxAddress`,
 `IPRouters`, `SubnetMask`
 
+### 4.6 WiFi WAN TCP block (JJ-5G)
+
+หลัง associate กับ `JJ-5G` (AIS guest WiFi):
+
+- `ping 192.168.1.1` / `8.8.8.8` ผ่าน
+- TCP ไป `192.168.1.1:80/443/22/53` timeout ทุกพอร์ต
+- `conntrack` แสดง `SYN_SENT [UNREPLIED]` แม้แต่ TCP จาก ONT เอง
+- จากฝั่ง LAN ที่อนุญาต (ผ่าน router ผู้ใช้ `<USER_GW>`) → `192.168.1.1:80` ได้ HTTP 200
+
+→ AP บล็อก TCP สำหรับ WiFi client (guest/captive) แต่ปล่อย ICMP/DNS
+→ WiFi WAN ใช้ไม่ได้; ต้องใช้ LAN4 หรือ SSID หลักของ router ผู้ใช้
+
+สถานะปิดบนเครื่องทดสอบ:
+
+```sh
+sendcmd 1 wlan_mgr apcli off
+ifconfig apcli5g0 down
+sendcmd 1 DB delr CMDPARAMINFO 0
+sendcmd 1 DB save
+```
+
 ---
 
 ## 5. สิ่งที่ลองแล้วและผล

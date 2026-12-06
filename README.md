@@ -1,9 +1,9 @@
 # ZTE F6107A (AIS) — WAN เป็น DHCP client แบบ Routed/NAT
 
-> **สถานะ: ใช้งานได้อัตโนมัติหลัง reboot แล้ว**<br>
-> WAN ปัจจุบันคือ Wi-Fi client `apcli5g0` (5 GHz) ได้ IP แบบ DHCP จาก AP ต้นทาง แล้ว NAT ออกให้ PC บน LAN3<br>
-> boot hook ใช้ตาราง `CMDPARAMINFO` ของ cspd (`ViewName=DEV.CMDPARAMINFO0`) → เรียก `/userconfig/boot_hook.sh`<br>
-> ทางเลือกเดิมคือ LAN4 (`eth3`) ใช้สคริปต์ชุดเดียวกันได้โดยเปลี่ยน `WANIF`
+> **สถานะ: ปิด WiFi WAN (`apcli5g`) แล้ว** — AP ต้นทาง `JJ-5G` (AIS guest WiFi) บล็อก TCP สำหรับ WiFi client (ICMP ผ่าน แต่ TCP/HTTP ไม่ผ่าน)<br>
+> boot hook (`CMDPARAMINFO`) ถูกถอดออกแล้ว; LAN3 (`<LAN_IP>`) ยังใช้จัดการเครื่องได้ปกติ<br>
+> ทางเลือกที่ใช้ได้: ต่อ LAN4 (`eth3`) เข้า router ของผู้ใช้ แล้วรัน `WANIF=eth3 /userconfig/wan_up.sh`<br>
+> ทางเลือก WiFi: ต่อ STA ไปยัง SSID หลักของ router ผู้ใช้ (ไม่ใช่ guest ของ AIS)
 
 ชื่อ repo ยังเป็น `wan4` เพราะเป็นจุดเริ่มต้นของการสืบค้น แต่ตอนนี้ใช้ WiFi เป็น WAN หลักแล้ว
 
@@ -202,6 +202,29 @@ cat /var/tmp/wan_status
 ping 8.8.8.8
 nslookup www.google.com
 ```
+
+---
+
+## Known issue: WiFi WAN (`JJ-5G`) บล็อก TCP
+
+ผลทดสอบบน ONT:
+
+| การทดสอบ | ผล |
+|---|---|
+| `ping 192.168.1.1` / `8.8.8.8` | ผ่าน |
+| TCP ไป `192.168.1.1:80/443/22/53` | timeout ทุกพอร์ต |
+| TCP จาก ONT เอง (`conntrack`) | `SYN_SENT [UNREPLIED]` |
+| TCP จากฝั่ง LAN ที่อนุญาต (ผ่าน router ผู้ใช้) → `192.168.1.1:80` | HTTP 200 |
+
+สรุป: `JJ-5G` เป็น guest/captive WiFi ของ AIS ที่อนุญาต ICMP/DNS แต่บล็อก TCP
+จนกว่าจะ authenticate กับ portal → ใช้เป็น WAN ไม่ได้
+
+ทางออก:
+1. ต่อ LAN4 (`eth3`) เข้า LAN ของ router ผู้ใช้ (แนะนำ)
+2. ต่อ STA ไปยัง SSID หลักของ router ผู้ใช้ (เช่น `<USER_SSID>`) ไม่ใช่ `JJ-5G`
+
+> สถานะปัจจุบัน: ปิด STA (`STAIF Enable=0`), `apcli5g0` down, ลบแถว `CMDPARAMINFO` แล้ว
+> (boot hook จะไม่ทำงานจนกว่าจะเพิ่มแถวกลับ)
 
 ---
 
