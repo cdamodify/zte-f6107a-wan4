@@ -191,23 +191,69 @@ grep -rn 'user\|bak\|source\|\. ' /etc/rcS.d
 | `sendcmd 1 integrate` | มีแค่ `wancstate` |
 | `sendcmd 1 cmd_param_mgr` | ไม่มี output |
 
-### 4.4 CMDPARAMINFO
+### 4.4 CMDPARAMINFO — boot hook ที่ใช้งานได้จริง
 
 ตารางมี field: `ViewName, CmdName, CmdInfo, TimeType, Timer, TimeCount, CmdFlag`
 
+#### กลไกใน cspd (`cspd_elf.bin`)
+
+| symbol / address | หน้าที่ |
+|---|---|
+| `CmdParamModuleInit` `0x6e220` | `OssCreateSubProc("cspd.cspd.cmd_param_mgr","cmd_param_mgr",0,0)` + `OssAttachEvHandler(name, table@0x30652c, 3)` |
+| event table `0x30652c` | `0x1100`→`CmdParamPowerOn` (`0x6e538`), `0x1103`→`CmdParamStart` (`0x6e3f8`), `0x1154`→`CmdParamTimerNotLoopMsg` (`0x6e264`) |
+| `CmdParamPowerOn` | `NEXT_STATE(1)` |
+| `CmdParamStart` | `memset` view 0x528, `dbAPILstView("CMDPARAMINFO","DEV",...)`, ต่อแถว: `TimeType==1` → `SET_LOOP_TIMER(0x64,4)`, `TimeType==0` → `PcStartProgram(CmdName, CmdInfo, 0, 0)` |
+| `CmdParamTimerNotLoopMsg` | `dbAPIQryView` เฉพาะ `TimeType==1`, นับ `Timer`/`TimeCount`, ครบแล้วเรียก `PcStartProgram` |
+| `PcStartProgram` (cspd `0x16e84` → liboss `0xdd78`) | ส่ง message ให้ `pc` |
+| `csp_exec_cmd` (pc `0xbd9c`) | `vfork()` + `execl("/bin/sh","sh","-c",CmdInfo)` |
+
+#### เงื่อนไขที่ทำให้แถว "มองเห็น"
+
+`dbAPILstView` → `dbViewGetList` (`libdb.so`) จะ format field `ViewName` ของแต่ละแถว แล้วเทียบกับ domain ที่ส่งเข้ามา (`"DEV"`) แบบ prefix
+แถวที่ `ViewName` ไม่ขึ้นต้นด้วย `DEV` (เช่น `wanup`, `bootmark`) จะถูกข้าม → `PcStartProgram` ไม่ถูกเรียก
+
+ค่าที่ใช้ได้:
+
 ```sh
 sendcmd 1 DB addr CMDPARAMINFO
-sendcmd 1 DB set CMDPARAMINFO 0 ViewName bootmark
-sendcmd 1 DB set CMDPARAMINFO 0 CmdName /userconfig/bootmark.sh
-sendcmd 1 DB set CMDPARAMINFO 0 TimeType 1
-sendcmd 1 DB set CMDPARAMINFO 0 Timer 1
-sendcmd 1 DB set CMDPARAMINFO 0 TimeCount 1
-sendcmd 1 DB set CMDPARAMINFO 0 CmdFlag 1
+sendcmd 1 DB set CMDPARAMINFO 0 ViewName  DEV.CMDPARAMINFO0
+sendcmd 1 DB set CMDPARAMINFO 0 CmdName   /userconfig/boot_hook.sh
+sendcmd 1 DB set CMDPARAMINFO 0 CmdInfo   /userconfig/boot_hook.sh
+sendcmd 1 DB set CMDPARAMINFO 0 TimeType  0
+sendcmd 1 DB set CMDPARAMINFO 0 Timer     0
+sendcmd 1 DB set CMDPARAMINFO 0 TimeCount 0
+sendcmd 1 DB set CMDPARAMINFO 0 CmdFlag   0
 sendcmd 1 DB save
 reboot
 ```
 
-binary มี symbol `CmdParamPowerOn` แต่หลัง reboot `/var/tmp/bootmark` **ไม่ถูกสร้าง** → ไม่ใช่ boot hook ที่ใช้งานได้
+#### ข้อจำกัดที่เจอระหว่างทดสอบ
+
+1. **`csp_exec_cmd` มี timeout สั้น** — หลัง `vfork()` จะ `waitpid(WNOHANG)` เป็นลูป (~800 รอบ) แล้ว `kill(pid, 9)`
+   ถ้า hook รันนานเกิน ~15–20 วินาทีจะถูกฆ่า (`/var/tmp/cmdparam_hook` มีแค่บรรทัดแรก)
+   → `boot_hook.sh` ต้อง `nohup /userconfig/boot_hook.sh worker </dev/null >/var/tmp/boot_worker.log 2>&1 &` แล้ว `exit 0`
+2. **`/bin/sh` ของ firmware ปิด math support** — `n=$((n+1))` ทำให้ `syntax error: you disabled math support for $((arith))` และ script ตายทั้งไฟล์
+   → ใช้ `/userconfig/busybox_zte seq 1 120` ใน `for` แทน
+3. **`sendcmd 1 wlan_mgr apcli 1` = reload STAProfile** — ถ้าเรียกซ้ำทุก ~5 วินาทีจะ reset FSM และ associate ไม่สำเร็จ
+   → เรียก `apcli on` + `apcli 1` ครั้งเดียว แล้วรอ 20–40 วินาที
+4. **`/usr/bin/timeout` เป็น BusyBox 1.17** — ใช้ `timeout -t 5 ...` ไม่ใช่ `timeout 5 ...`
+
+#### หลักฐานว่า hook ทำงาน
+
+หลัง reboot (ด้วยแถว `ViewName=DEV.CMDPARAMINFO0`):
+
+```text
+/var/tmp/cmdparam_hook  ->  CMDPARAM_HOOK Thu Jan  1 00:00:27 UTC 1970
+/var/tmp/wan_up.log     ->  wan_up done (apcli5g0) ...
+ifconfig apcli5g0       ->  inet addr:<STA_IP>/24
+ip route                ->  default via <UPSTREAM_GW> dev apcli5g0
+(จาก PC LAN3) tracert 1.1.1.1
+                        ->  hop1 <LAN_IP> (ONT), hop2 <UPSTREAM_GW> (AP), hop3 <ISP_GW>
+```
+
+หลัง reboot ใช้เวลา ~1–2 นาทีจน WAN พร้อม (`worker: assoc retry=N` แล้ว `worker: wan_up done`)
+
+> ก่อนแก้ `ViewName` เป็น `DEV.*` แถวถูกบันทึกอยู่ (`sendcmd 1 DB p CMDPARAMINFO` เห็น) แต่ `/var/tmp/cmdparam_hook` ไม่ถูกสร้าง — ยืนยันว่าเป็นปัญหาที่ filter ไม่ใช่การ save
 
 ---
 

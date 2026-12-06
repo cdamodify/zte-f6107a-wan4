@@ -1,9 +1,9 @@
 # ZTE F6107A (AIS) — WAN เป็น DHCP client แบบ Routed/NAT
 
-> **สถานะ: ใช้งานได้แล้ว (ต้องรันสคริปต์ด้วยมือหลัง reboot)**<br>
+> **สถานะ: ใช้งานได้อัตโนมัติหลัง reboot แล้ว**<br>
 > WAN ปัจจุบันคือ Wi-Fi client `apcli5g0` (5 GHz) ได้ IP แบบ DHCP จาก AP ต้นทาง แล้ว NAT ออกให้ PC บน LAN3<br>
-> ทางเลือกเดิมคือ LAN4 (`eth3`) ใช้สคริปต์ชุดเดียวกันได้โดยเปลี่ยน `WANIF`<br>
-> ยัง **ไม่พบ boot hook** ที่เขียนได้ → ต้องรัน `/userconfig/wan_up.sh` เองทุกครั้งหลัง reboot
+> boot hook ใช้ตาราง `CMDPARAMINFO` ของ cspd (`ViewName=DEV.CMDPARAMINFO0`) → เรียก `/userconfig/boot_hook.sh`<br>
+> ทางเลือกเดิมคือ LAN4 (`eth3`) ใช้สคริปต์ชุดเดียวกันได้โดยเปลี่ยน `WANIF`
 
 ชื่อ repo ยังเป็น `wan4` เพราะเป็นจุดเริ่มต้นของการสืบค้น แต่ตอนนี้ใช้ WiFi เป็น WAN หลักแล้ว
 
@@ -95,6 +95,7 @@ cspd จะเอา `apcli5g0` เข้า `br0` อัตโนมัติ�
 7. **DHCP client ภายนอกทำงานได้** — BusyBox `udhcpc` (armel) ได้ lease `<STA_IP>/24` และ gateway `<UPSTREAM_GW>`
 8. **NAT + forwarding + policy routing ทำงานได้** — PC บน LAN3 ping `8.8.8.8` สำเร็จ (~10 ms)
 9. **LAN4 ยังใช้เป็น WAN สำรองได้** — เปลี่ยน `WANIF=eth3` ตอนรันสคริปต์
+10. **Boot hook อัตโนมัติ** — `CMDPARAMINFO` + `/userconfig/boot_hook.sh` เรียก `wan_up.sh` เองหลัง reboot (ไม่ต้องรันมือ)
 
 ### สแกน WiFi
 
@@ -143,7 +144,7 @@ arp -s <OLD_LAN_IP> <ONT_BR0_MAC>
 
 ## วิธีใช้งาน
 
-> ทำซ้ำหลัง reboot ทุกครั้งจนกว่าจะพบ boot hook ถาวร
+> หลัง reboot ระบบรันให้อัตโนมัติผ่าน `/userconfig/boot_hook.sh` แล้ว — หัวข้อนี้ใช้เมื่อต้องการติดตั้งใหม่ รันซ้ำ หรือทดสอบด้วยมือ
 
 ### 1. เตรียมไฟล์บน ONT (ทำครั้งเดียว)
 
@@ -152,6 +153,7 @@ arp -s <OLD_LAN_IP> <ONT_BR0_MAC>
 | `busybox_zte` | BusyBox **armel** ที่ใช้รัน `udhcpc` |
 | `udhcpc.script` | ตั้ง IP/route/DNS/NAT/policy หลังได้ lease |
 | `wan_up.sh` | สคริปต์หลัก: ถอด apcli ออกจาก bridge + policy route + เริ่ม DHCP |
+| `boot_hook.sh` | entry point ของ boot hook: รอ STA associate แล้วเรียก `wan_up.sh` |
 
 ตัวอย่าง push ผ่าน TFTP (จาก PC):
 
@@ -165,7 +167,8 @@ python tools/tftp_rrq.py ./payload 6974
 curl --tftp-no-options -s -o /userconfig/busybox_zte tftp://<PC_IP>:6974/busybox_armel
 curl --tftp-no-options -s -o /userconfig/udhcpc.script tftp://<PC_IP>:6974/udhcpc.script
 curl --tftp-no-options -s -o /userconfig/wan_up.sh    tftp://<PC_IP>:6974/wan_up.sh
-chmod +x /userconfig/busybox_zte /userconfig/udhcpc.script /userconfig/wan_up.sh
+curl --tftp-no-options -s -o /userconfig/boot_hook.sh tftp://<PC_IP>:6974/boot_hook.sh
+chmod +x /userconfig/busybox_zte /userconfig/udhcpc.script /userconfig/wan_up.sh /userconfig/boot_hook.sh
 ```
 
 ### 2. รันสคริปต์
@@ -202,6 +205,68 @@ nslookup www.google.com
 
 ---
 
+## Boot hook (CMDPARAMINFO)
+
+cspd มีโมดูล `cmd_param_mgr` ที่อ่านตาราง `CMDPARAMINFO`:
+
+| event | handler | ทำอะไร |
+|---|---|---|
+| `0x1100` (POWER ON) | `CmdParamPowerOn` | `NEXT_STATE(1)` |
+| `0x1103` (START) | `CmdParamStart` | list แถว domain `DEV` → `PcStartProgram(CmdName, CmdInfo, 0, 0)` |
+| `0x1154` | `CmdParamTimerNotLoopMsg` | จัดการ timer ของแถว `TimeType=1` |
+
+`PcStartProgram` → `pc` → `csp_exec_cmd()` → `execl("/bin/sh", "sh", "-c", CmdInfo)`
+
+### ข้อจำกัดที่ต้องรู้
+
+1. **`ViewName` ต้องขึ้นต้นด้วย domain** — `CmdParamStart` เรียก `dbAPILstView("CMDPARAMINFO", "DEV", ...)`; แถวที่ `ViewName` ไม่ขึ้นต้นด้วย `DEV` (เช่น `wanup`, `bootmark`) จะถูกข้าม
+2. **hook มีเวลาสั้น** — `csp_exec_cmd()` รอแล้ว `kill(pid, 9)` (~15–20 วินาที) ดังนั้น `boot_hook.sh` ต้อง `nohup ... &` worker แล้ว `exit 0` ทันที
+3. **`/bin/sh` ปิด math** — ห้ามใช้ `$(( ))` (parse error ทั้งไฟล์); ใช้ `/userconfig/busybox_zte seq` หรือ `expr`
+4. **`apcli 1` reset association** — เรียกครั้งเดียวแล้วรอ 20–40 วินาที อย่าเรียกซ้ำทุก 5 วินาที
+
+### Flow ของ `boot_hook.sh`
+
+```text
+0x1103 → boot_hook.sh (จบเร็ว)
+           └─ nohup boot_hook.sh worker
+                ├─ wait wlan_mgr
+                ├─ apcli on + apcli 1 (5 GHz)
+                ├─ wait associate (iwconfig)
+                ├─ wan_up.sh  (delif br0, udhcpc, NAT, policy route)
+                └─ guard: ถ้า cspd เอา apcli5g0 กลับเข้า br0 → delif
+```
+
+### ผลทดสอบ auto-boot (reboot จริง)
+
+```text
+/var/tmp/cmdparam_hook:
+  CMDPARAM_HOOK Thu Jan  1 00:00:27 UTC 1970
+  worker: wlan_mgr tries=1
+  worker: assoc retry=2
+  apcli5g0 ... ESSID:"<SSID>" ... Access Point: <AP_BSSID>
+  worker: wan_up done ...
+
+/var/tmp/wan_up.log:      wan_up done (apcli5g0)
+ifconfig apcli5g0:        inet addr:<STA_IP>/24 ... RUNNING
+ip route:                 default via <UPSTREAM_GW> dev apcli5g0
+brctl show br0:           apcli5g0 ไม่อยู่ใน bridge
+```
+
+หลัง reboot ใช้เวลาประมาณ ~1–2 นาทีจน WAN พร้อม (ขึ้นกับเวลา associate ของ STA)
+
+ทดสอบจาก PC LAN3 โดยบังคับ route ผ่าน ONT:
+
+```text
+tracert 1.1.1.1
+  1  <LAN_IP>          <- ONT
+  2  <UPSTREAM_GW>     <- AP ต้นทาง
+  3  <ISP_GW>          <- ออกเน็ต
+```
+
+ไฟล์: [`scripts/boot_hook.sh`](scripts/boot_hook.sh)
+
+---
+
 ## การตั้งค่า DB ที่ค้างอยู่
 
 ค่าต่อไปนี้ถูก `sendcmd 1 DB save` ไว้แล้ว:
@@ -209,7 +274,7 @@ nslookup www.google.com
 ```text
 IPv4Address 0 IPAddress=<LAN_IP> SubnetMask=<LAN_MASK>
 
-STAIF 0 Enable=1
+STAIF 0 Enable=1   # boot_hook.sh เรียก "apcli on" ตั้งเป็น 1 ทุก boot
 STAProfile 1 ESSID=<SSID> BSSID=<AP_BSSID> AuthMode=3 EncrypType=2
 STAProfile 1 WPAPSK=<WIFI_PASSWORD> Channel=<CHANNEL> CardBind=2 Valid=1
 
@@ -223,13 +288,29 @@ WANCIP 0 EthLink=DEV.ETH.LINK3 IPInterface=DEV.IP.IF5 DHCPClient=DEV.V4DP.CLIENT
 Relation 2 Path=DEV.ETH.IF4.DEV.ETH.LINK3.DEV.IP.IF5.DEV.V4DP.CLIENT3
 ```
 
-แถวที่เพิ่มเพื่อทดสอบ hook และยังไม่ได้ผล (ควรลบออกถ้าไม่ต้องการ):
+แถว boot hook ที่ใช้งานได้:
 
 ```text
-CMDPARAMINFO 0 ViewName=bootmark CmdName=/userconfig/bootmark.sh TimeType=1 Timer=1 TimeCount=1 CmdFlag=1
+CMDPARAMINFO 0 ViewName=DEV.CMDPARAMINFO0 CmdName=/userconfig/boot_hook.sh CmdInfo=/userconfig/boot_hook.sh TimeType=0 Timer=0 TimeCount=0 CmdFlag=0
 ```
 
-คำสั่งลบ:
+> `ViewName` **ต้องขึ้นต้นด้วย `DEV`** (เช่น `DEV.CMDPARAMINFO0`) เพราะ `dbViewGetList()` กรองแถวด้วย prefix ของ domain ที่ `CmdParamStart` ส่งเข้ามา (`"DEV"`)
+
+เพิ่ม/แก้แถว:
+
+```sh
+sendcmd 1 DB addr CMDPARAMINFO
+sendcmd 1 DB set CMDPARAMINFO 0 ViewName  DEV.CMDPARAMINFO0
+sendcmd 1 DB set CMDPARAMINFO 0 CmdName   /userconfig/boot_hook.sh
+sendcmd 1 DB set CMDPARAMINFO 0 CmdInfo   /userconfig/boot_hook.sh
+sendcmd 1 DB set CMDPARAMINFO 0 TimeType  0
+sendcmd 1 DB set CMDPARAMINFO 0 Timer     0
+sendcmd 1 DB set CMDPARAMINFO 0 TimeCount 0
+sendcmd 1 DB set CMDPARAMINFO 0 CmdFlag   0
+sendcmd 1 DB save
+```
+
+คำสั่งลบ (ถ้าไม่ต้องการ):
 
 ```sh
 sendcmd 1 DB delr CMDPARAMINFO 0
@@ -248,6 +329,7 @@ zte-f6107a-wan4/
 │   └── INVESTIGATION.md      # บันทึกการสืบค้นเชิงลึก/หลักฐานทั้งหมด
 ├── scripts/
 │   ├── wan_up.sh             # สคริปต์หลัก (WANIF เปลี่ยนได้)
+│   ├── boot_hook.sh          # entry point ของ CMDPARAMINFO boot hook
 │   └── udhcpc.script         # notify script ของ udhcpc
 └── tools/
     ├── shf.py                # รันคำสั่ง shell ผ่าน telnet จากไฟล์คำสั่ง
@@ -256,13 +338,15 @@ zte-f6107a-wan4/
 
 ---
 
-## สิ่งที่ยังติดอยู่ / แผนต่อไป
+## สถานะ / แผนต่อไป
 
-1. **หา boot hook ที่ writable จริง** — ตรวจ `/Plugin`, `/usr/local/ct`, `/tagparam/paramtag`, `pc_startproc_list`, `usrcfgExt` ให้ครบทุก reference
-2. **ทำให้ STA ถูก bring up โดย firmware** — ตอนนี้ `STAIF Enable=1` ช่วย associate ได้ แต่ยังต้องรัน `udhcpc` เอง
-3. **แทนที่ `/bin/dhcpc` ด้วย bind mount ตอน boot** — ถ้าหา hook ได้จะเลิกพึ่งสคริปต์ภายนอก
-4. **แก้ rootfs ให้ rw** — `mount -o remount,rw` คืนค่า 0 แต่ไม่เปลี่ยน mount flag
-5. **ยอมรับรัน `/userconfig/wan_up.sh` ด้วยมือหลัง reboot** — ทางเลือกนี้ใช้งานได้แล้ว
+- [x] หา boot hook ที่เขียนได้จริง → `CMDPARAMINFO` + `boot_hook.sh`
+- [x] ให้ STA associate อัตโนมัติ → `sendcmd 1 wlan_mgr apcli on` + `apcli 1`
+- [x] WAN/DHCP/NAT/policy route อัตโนมัติหลัง reboot → `wan_up.sh`
+- [x] Management จาก LAN3 ยังใช้ได้หลัง reboot
+- [ ] (ทางเลือก) ลดเวลา boot→WAN โดย poll/trigger event ของ wlan_mgr แทนการ sleep
+- [ ] (ทางเลือก) watchdog renew DHCP หาก link หลุดนาน
+- [ ] (ทางเลือก) ลบแถว/ไฟล์ทดสอบที่ไม่ใช้ เช่น `bootmark.sh`, `192.168.1.x` บน PC
 
 ---
 
