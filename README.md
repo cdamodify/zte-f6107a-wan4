@@ -1,10 +1,5 @@
 # ZTE F6107A (AIS) — WAN เป็น DHCP client แบบ Routed/NAT
 
-> **สถานะ: ปิด WiFi WAN (`apcli5g`) แล้ว** — AP ต้นทาง `JJ-5G` (AIS guest WiFi) บล็อก TCP สำหรับ WiFi client (ICMP ผ่าน แต่ TCP/HTTP ไม่ผ่าน)<br>
-> boot hook (`CMDPARAMINFO`) ถูกถอดออกแล้ว; LAN3 (`<LAN_IP>`) ยังใช้จัดการเครื่องได้ปกติ<br>
-> ทางเลือกที่ใช้ได้: ต่อ LAN4 (`eth3`) เข้า router ของผู้ใช้ แล้วรัน `WANIF=eth3 /userconfig/wan_up.sh`<br>
-> ทางเลือก WiFi: ต่อ STA ไปยัง SSID หลักของ router ผู้ใช้ (ไม่ใช่ guest ของ AIS)
-
 ชื่อ repo ยังเป็น `wan4` เพราะเป็นจุดเริ่มต้นของการสืบค้น แต่ตอนนี้ใช้ WiFi เป็น WAN หลักแล้ว
 
 Repositori นี้เป็นบันทึกการสืบค้น / reverse engineering ของ ONT รุ่น F6107A (AIS, Thailand) เพื่อทำให้ WAN เป็น DHCP client แบบ routed + NAT โดยไม่ย้ายสาย และยังคงเข้าถึง web/telnet/root จาก LAN3 ได้
